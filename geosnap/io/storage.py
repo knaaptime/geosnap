@@ -288,7 +288,7 @@ def store_acs(years="all", level="tract", data_dir="auto"):
     ----------
     years : list (optional)
         subset of years to collect. Default is 'all' to fetch every available vintage.
-        Currently 2012-2021 vintages are available
+        Currently 2012-2024 vintages are available
     level : str (optional)
         geography level to fetch. Options: {'tract', 'bg'} for tract
         or blockgroup

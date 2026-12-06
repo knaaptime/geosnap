@@ -1,10 +1,17 @@
 import json
 import os
 import pathlib
+import re
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import zipfile
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    ThreadPoolExecutor,
+    as_completed,
+    wait,
+)
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -211,8 +218,6 @@ _RETRIABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 def _redact_key(url):
     """Strip the ``key=`` query parameter so the API key never lands in logs."""
-    import re
-
     return re.sub(r"([?&]key=)[^&]*", r"\1***", url)
 
 
@@ -294,6 +299,12 @@ def _acs5_request(year, params, session=None, timeout=60, max_retries=6, backoff
     ) from last_error
 
 
+# ACS detailed tables are the B and C series: five digits (B01001), or six for
+# the B99xxxx allocation tables (B992512), optionally suffixed with a
+# race-iteration letter (B01001A) and/or "PR" (B07001PR).
+_DETAIL_TABLE_RE = re.compile(r"[BC]\d{5,6}[A-Z]*")
+
+
 def _load_acs5_variable_groups(year, cache_dir, overwrite=False):
     """Fetch ACS5 variables metadata and return group->variable list mapping."""
     cache_dir = pathlib.Path(cache_dir)
@@ -317,6 +328,12 @@ def _load_acs5_variable_groups(year, cache_dir, overwrite=False):
         if not grp:
             continue
         if meta.get("predicateOnly"):
+            continue
+        # Only real detailed tables. The metadata also carries a "N/A" group
+        # (NAME/GEO_ID and friends) and, in some vintages, a junk group label
+        # holding a comma-joined list of every table; requesting either yields
+        # a guaranteed 400 for every state.
+        if not _DETAIL_TABLE_RE.fullmatch(grp):
             continue
         # Include estimate, MOE, annotations, percent estimates and associated MOEs.
         if not (
@@ -342,6 +359,49 @@ def _load_states_fips():
     this_dir = pathlib.Path(os.path.dirname(os.path.abspath(__file__)))
     st = pd.read_csv(this_dir / "stfipstable.csv", dtype={"FIPS Code": str})
     return sorted(st["FIPS Code"].str.zfill(2).unique().tolist())
+
+
+# The 50 states, DC (11) and Puerto Rico (72). Codes 03, 07, 14, 43 and 52 are
+# retired, and the island areas (60, 66, 69, 78) are surveyed separately, so
+# none of them appear in the ACS5.
+_ACS_STATE_FIPS = frozenset(
+    [f"{i:02d}" for i in range(1, 57) if i not in (3, 7, 14, 43, 52)] + ["72"]
+)
+
+
+def _load_acs5_states(year, cache_dir, api_key=None, overwrite=False):
+    """Return the state FIPS codes that ``year``'s ACS5 actually publishes.
+
+    ``stfipstable.csv`` carries legacy and territory codes (07, 60, 66, 69, 74,
+    78, ...) that the ACS does not tabulate. Asking the API for its own state
+    list keeps a national build from spending one guaranteed failure per
+    variable group on each of them. Falls back to the local table (restricted
+    to codes the ACS could plausibly publish) if the request fails.
+    """
+    cache_dir = pathlib.Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / f"states_{year}.json"
+
+    if path.exists() and not overwrite:
+        with path.open("r") as f:
+            return json.load(f)
+
+    try:
+        rows = _acs5_request(
+            year, {"get": "NAME", "for": "state:*"}, api_key=api_key
+        )
+    except Exception as err:
+        warn(
+            f"Could not fetch the ACS5 state list ({err}); falling back to the "
+            "local FIPS table.",
+            stacklevel=2,
+        )
+        return [s for s in _load_states_fips() if s in _ACS_STATE_FIPS]
+
+    states = sorted(row[1] for row in rows[1:])
+    with path.open("w") as f:
+        json.dump(states, f)
+    return states
 
 
 def _load_state_counties(year, state_fips, cache_dir, api_key=None, overwrite=False):
@@ -419,6 +479,26 @@ class GroupUnavailableError(Exception):
     that *are* available.
     """
     pass
+
+
+# The ACS API reports estimates it cannot publish as large negative codes rather
+# than as missing values: -666666666 (could not be computed), -999999999 (too few
+# sample cases), -888888888 (not applicable), and a few others. No real estimate
+# is negative on that scale, and the geodatabase tables the earlier vintages were
+# built from carry those cells as null, so anything at or below this is missing.
+_ACS_SENTINEL_THRESHOLD = -1e8
+
+
+def _clean_acs5_estimates(frame):
+    """Return ``frame`` as float64 with ACS API annotation codes replaced by NaN.
+
+    Left in place, the codes pass straight through into published tables: a
+    tract whose median income could not be computed reports -666,666,666, and
+    any mean or rate that touches it is wrong.
+    """
+    frame = frame.apply(lambda col: pd.to_numeric(col, errors="coerce"))
+    frame = frame.astype("float64")
+    return frame.mask(frame <= _ACS_SENTINEL_THRESHOLD)
 
 
 def _is_estimate_column(col):
@@ -512,6 +592,12 @@ def _download_acs5_chunk(
             marker in body
             for marker in ("too large", "too many rows", "request-uri too long")
         )
+        # A whole-state request for a wide group is also how this endpoint
+        # times out or 500s: the response the server is trying to build is
+        # simply too big. Those exhaust their retries with no useful status,
+        # so treat them as "too large" too and let the caller split the state
+        # into counties rather than losing the chunk entirely.
+        too_large = too_large or err.code is None or err.code in (500, 502, 503, 504)
         if state_level and too_large:
             raise StateLevelTooLargeError(
                 f"state-level request too large for {level}|{state}|{group}"
@@ -550,6 +636,14 @@ def _download_file(url, dest, timeout=120, max_retries=4, backoff=1.0):
         try:
             with urlopen(url, timeout=timeout) as resp, open(tmp, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
+            # The Census CDN answers some rejected requests with a 200 and an
+            # HTML page. Saved as-is, that page poisons the cache: every later
+            # run finds the file present and reuses it. Refuse anything that is
+            # not the archive we asked for, and retry.
+            if dest.suffix == ".zip" and not zipfile.is_zipfile(tmp):
+                size = tmp.stat().st_size
+                tmp.unlink()
+                raise ValueError(f"{url} did not return a zip archive ({size} bytes)")
             os.replace(tmp, dest)
             return dest
         except HTTPError as err:
@@ -606,7 +700,8 @@ def _load_tiger_geometry(
             f"tl_{year}_{state}_{token}.zip"
         )
         zpath = cache_dir / f"tl_{year}_{state}_{token}.zip"
-        if overwrite or not zpath.exists():
+        # re-fetch a cached archive that is missing or not a valid zip
+        if overwrite or not zipfile.is_zipfile(zpath):
             try:
                 _download_file(url, zpath, timeout=timeout)
             except HTTPError as err:
@@ -616,6 +711,7 @@ def _load_tiger_geometry(
         return pyogrio.read_dataframe(f"/vsizip/{zpath}")
 
     frames = []
+    failed = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_one, s): s for s in states}
         for fut in tqdm(
@@ -627,11 +723,20 @@ def _load_tiger_geometry(
             try:
                 gdf = fut.result()
             except Exception as err:
-                warn(f"skipping geometry for state {state}: {err}", stacklevel=2)
+                failed[state] = err
                 continue
             if gdf is not None and len(gdf):
                 frames.append(gdf)
 
+    # A state whose boundaries cannot be read must stop the build. Warning and
+    # carrying on produced a 2024 tract table in which all of North Dakota had no
+    # geometry, and caching that partial national file made the gap permanent.
+    if failed:
+        detail = "; ".join(f"{s}: {e}" for s, e in sorted(failed.items()))
+        raise RuntimeError(
+            f"TIGER {level} geometry for {year} could not be read for "
+            f"{len(failed)} state(s); nothing was cached. {detail}"
+        )
     if not frames:
         raise RuntimeError(f"No TIGER {level} geometry could be downloaded for {year}")
 
@@ -688,7 +793,17 @@ def _assemble_acs5_chunks(level, year, chunk_dir, output_dir, geometry=None):
             .drop_duplicates(subset=["geoid"])
             .set_index("geoid")
         )
-        frames.append(frame.apply(pd.to_numeric, errors="coerce"))
+        frame = _clean_acs5_estimates(frame)
+        # Drop empty columns here rather than only after the concat. Each
+        # estimate column comes from exactly one group, so a column that is
+        # null across its own group's chunks is null in the merged table too --
+        # the result is identical, but at block-group level this keeps ~14k
+        # never-tabulated columns (tens of GB once aligned on 240k rows) out of
+        # the wide concat instead of materializing them and dropping them after.
+        frame = frame.dropna(axis=1, how="all")
+        if frame.empty or not len(frame.columns):
+            continue
+        frames.append(frame)
 
     if not frames:
         raise RuntimeError("No estimate columns were found across chunks")
@@ -792,7 +907,7 @@ def convert_census_acs5(
     metadata_dir.mkdir(parents=True, exist_ok=True)
 
     groups = _load_acs5_variable_groups(year, metadata_dir, overwrite=overwrite)
-    states = _load_states_fips()
+    states = _load_acs5_states(year, metadata_dir, api_key=api_key, overwrite=overwrite)
 
     # Enumerate counties for every state in parallel.  The previous code
     # issued these ~50 requests serially before any chunk downloading
@@ -908,7 +1023,17 @@ def convert_census_acs5(
                 _local.session = requests.Session()
             return _local.session
 
+        # "Group X does not exist" is a property of the dataset, not of one
+        # state, so the first state to report it settles the question for the
+        # other 51 -- worth short-circuiting when a vintage drops a few hundred
+        # tables.
+        unavailable_groups = set()
+        _unavailable_lock = threading.Lock()
+
         def _worker(state, county, group, chunk_path, state_level_flag=True):
+            with _unavailable_lock:
+                if group in unavailable_groups:
+                    return ("SKIP", state, group)
             try:
                 return _download_acs5_chunk(
                     year,
@@ -929,78 +1054,109 @@ def convert_census_acs5(
                 return ("FALLBACK", state, group)
             except GroupUnavailableError:
                 # Table is not tabulated for this geography; skip, don't fail.
+                with _unavailable_lock:
+                    unavailable_groups.add(group)
                 return ("SKIP", state, group)
-
-        # Track fallback tasks to enqueue
-        fallback_tasks = []
 
         # Batched manifest writes: only checkpoint every ``manifest_interval``
         # completions or every ``manifest_period`` seconds.  Writing on every
         # completion re-sorts/re-serializes the whole manifest under the GIL
         # and starves the worker threads.
-        completions_since_save = 0
-        last_save_time = time.time()
+        checkpoint = {"n": 0, "t": time.time()}
 
-        try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {}
-                for tid, state, county, group, chunk_path in pending:
-                    fut = pool.submit(
-                        _worker, state, county, group, chunk_path, state_level
-                    )
-                    futures[fut] = (tid, state, county, group, chunk_path)
+        def _maybe_checkpoint():
+            checkpoint["n"] += 1
+            now = time.time()
+            if (
+                checkpoint["n"] >= manifest_interval
+                or now - checkpoint["t"] >= manifest_period
+            ):
+                _save_manifest()
+                checkpoint["n"] = 0
+                checkpoint["t"] = now
 
-                for fut in tqdm(
-                    as_completed(futures),
-                    total=len(futures),
-                    desc=f"Downloading {level}",
-                ):
-                    tid, state, county, group, chunk_path = futures[fut]
-                    try:
-                        result = fut.result()
-                        if isinstance(result, tuple) and result[0] == "FALLBACK":
-                            # Enqueue county-level tasks for this state/group
-                            fallback_tasks.append((state, group))
-                            failed[tid] = (
-                                "State-level request too large, "
-                                "will retry at county-level"
+        def _run_tasks(task_list, state_level_flag, desc):
+            """Run ``task_list`` through the pool, returning fallback requests.
+
+            Futures are submitted in a bounded window rather than all at once:
+            a national block-group build at county level is millions of tasks,
+            and materializing a Future per task ahead of time costs gigabytes
+            before the first request goes out.
+            """
+            fallbacks = []
+            window = max(workers * 8, 64)
+            pending_iter = iter(task_list)
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {}
+
+                    def _submit_next():
+                        try:
+                            tid, state, county, group, chunk_path = next(pending_iter)
+                        except StopIteration:
+                            return False
+                        fut = pool.submit(
+                            _worker, state, county, group, chunk_path,
+                            state_level_flag,
+                        )
+                        futures[fut] = (tid, state, group)
+                        return True
+
+                    for _ in range(window):
+                        if not _submit_next():
+                            break
+
+                    with tqdm(total=len(task_list), desc=desc) as bar:
+                        while futures:
+                            done, _ = wait(
+                                list(futures), return_when=FIRST_COMPLETED
                             )
-                        elif isinstance(result, tuple) and result[0] == "SKIP":
-                            skipped.add(tid)
-                            failed.pop(tid, None)
-                        else:
-                            completed.add(tid)
-                            failed.pop(tid, None)
-                    except Exception as err:  # pragma: no cover
-                        failed[tid] = str(err)
-
-                    completions_since_save += 1
-                    now = time.time()
-                    if (
-                        completions_since_save >= manifest_interval
-                        or now - last_save_time >= manifest_period
-                    ):
-                        _save_manifest()
-                        completions_since_save = 0
-                        last_save_time = now
-        except BaseException:
-            # Ensure a checkpoint exists before bubbling up (Ctrl-C, etc.).
+                            for fut in done:
+                                tid, state, group = futures.pop(fut)
+                                try:
+                                    result = fut.result()
+                                    if (
+                                        isinstance(result, tuple)
+                                        and result[0] == "FALLBACK"
+                                    ):
+                                        fallbacks.append((state, group))
+                                        failed[tid] = (
+                                            "State-level request too large, "
+                                            "will retry at county-level"
+                                        )
+                                    elif (
+                                        isinstance(result, tuple)
+                                        and result[0] == "SKIP"
+                                    ):
+                                        skipped.add(tid)
+                                        failed.pop(tid, None)
+                                    else:
+                                        completed.add(tid)
+                                        failed.pop(tid, None)
+                                except Exception as err:
+                                    failed[tid] = _redact_key(str(err))
+                                bar.update(1)
+                                _maybe_checkpoint()
+                                _submit_next()
+            except BaseException:
+                # Ensure a checkpoint exists before bubbling up (Ctrl-C, etc.).
+                _save_manifest()
+                raise
             _save_manifest()
-            raise
-        else:
-            _save_manifest()
+            return fallbacks
 
-        # Handle fallback tasks (county-level for failed state/group)
+        fallback_tasks = _run_tasks(
+            pending, state_level, f"Downloading {level}"
+        )
+
+        # Any state/group the API refused to serve whole gets retried one
+        # county at a time.
         if fallback_tasks:
-            # Remove failed state-level tasks from completed/failed
             for state, group in fallback_tasks:
                 tid = f"{level}|{state}|{group}"
-                if tid in completed:
-                    completed.remove(tid)
-                if tid in failed:
-                    del failed[tid]
+                completed.discard(tid)
+                failed.pop(tid, None)
 
-            # Build new county-level tasks for each failed state/group
             county_level_tasks = []
             for state, group in fallback_tasks:
                 counties = _load_state_counties(
@@ -1017,55 +1173,17 @@ def convert_census_acs5(
                     if (
                         not overwrite
                         and resume
-                        and (tid in completed or chunk_path.exists())
+                        and (tid in completed or tid in skipped or chunk_path.exists())
                     ):
-                        completed.add(tid)
+                        if tid not in skipped:
+                            completed.add(tid)
                         continue
                     county_level_tasks.append((tid, state, county, group, chunk_path))
 
-            # Run county-level tasks (batched manifest writes, same as above)
-            completions_since_save = 0
-            last_save_time = time.time()
-            try:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = {}
-                    for tid, state, county, group, chunk_path in county_level_tasks:
-                        fut = pool.submit(
-                            _worker, state, county, group, chunk_path, False
-                        )
-                        futures[fut] = tid
+            _run_tasks(
+                county_level_tasks, False, f"Fallback county-level {level}"
+            )
 
-                    for fut in tqdm(
-                        as_completed(futures),
-                        total=len(futures),
-                        desc=f"Fallback county-level {level}",
-                    ):
-                        tid = futures[fut]
-                        try:
-                            result = fut.result()
-                            if isinstance(result, tuple) and result[0] == "SKIP":
-                                skipped.add(tid)
-                                failed.pop(tid, None)
-                            else:
-                                completed.add(tid)
-                                failed.pop(tid, None)
-                        except Exception as err:
-                            failed[tid] = str(err)
-
-                        completions_since_save += 1
-                        now = time.time()
-                        if (
-                            completions_since_save >= manifest_interval
-                            or now - last_save_time >= manifest_period
-                        ):
-                            _save_manifest()
-                            completions_since_save = 0
-                            last_save_time = now
-            except BaseException:
-                _save_manifest()
-                raise
-            else:
-                _save_manifest()
 
     # Assemble whatever completed rather than discarding a large national
     # download because a handful of chunks failed. Genuinely-failed chunks are
@@ -1217,57 +1335,91 @@ def _get_inflate_coef(given_year, base_year):
     return inflator[base_year] / inflator[given_year]
 
 
-def process_acs(df):
-    """Calculate variables from the geosnap codebook to match the LTDB veriable set.
+def process_acs(df, overrides=None):
+    """Calculate the geosnap codebook variables from raw ACS estimate columns.
 
-    This function expects a massive input dataframe generated by downloading all
-    necessary varibales from the geosnap codebook. The best way to get all these
-    variables is to use the `geosnap.io.process_census_gdb` function. Note that
-    calling this function on the full dataset requires *a lot* of memory.
+    Takes the wide table of raw ACS variables produced by
+    :func:`convert_census_acs5` (or, for older vintages, by
+    :func:`convert_census_gdb`) and evaluates the codebook in
+    ``variables.csv``: first the ``acs`` relations that map one or more raw
+    estimate columns onto a named count (``n_*``), then the ``formula`` column
+    that derives rates and percentages (``p_*``) from those counts.
 
     Parameters
     ----------
-    df : pandas.DataFrame
-        DataFrame contining raw census data (as processed by `fetch_acs`).
-        (expects GEOID as a column, not as index)
+    df : pandas.DataFrame or geopandas.GeoDataFrame
+        Raw census data with ``GEOID`` as a column (not the index). A
+        ``geometry`` column, if present, is carried through untouched.
+    overrides : dict, optional
+        ``{variable: relation}`` replacing the codebook's ``acs`` relation for
+        those variables. Use it when a vintage publishes a variable under a
+        different table than the current codebook names -- e.g. the language
+        tables, which moved from B16001 to C16001 in 2016.
 
     Returns
     -------
-    geopandas.GeoDataFrame
-        a geodataframe holding
+    geopandas.GeoDataFrame or pandas.DataFrame
+        Codebook variables indexed by ``GEOID``, in codebook order. A
+        GeoDataFrame when the input carried geometry.
     """
-    from .._data import DataStore
-
-    geoms = df["geometry"].copy()
-
     _variables = pd.read_csv(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "variables.csv")
     )
 
-    evalcols = [_normalize_relation(rel) for rel in _variables["acs"].dropna().tolist()]
-    varnames = _variables.dropna(subset=["acs"])["variable"]
-    evals = [parts[0] + "=" + parts[1] for parts in zip(varnames, evalcols)]
+    # name -> expression, in codebook order: raw-column relations first, then
+    # the formulas, which may reference anything defined before them.
+    exprs = {
+        name: _normalize_relation(relation)
+        for name, relation in zip(_variables["variable"], _variables["acs"])
+        if isinstance(relation, str)
+    }
+    if overrides:
+        exprs.update(overrides)
+    for formula in _variables["formula"].dropna():
+        name, _, expression = str(formula).partition("=")
+        exprs[name.strip()] = expression.strip()
 
-    tempkeeps = [col for col in df.columns if col in evalcols]
-    df = df[tempkeeps + ["geometry", "GEOID"]]
-    df.set_index("GEOID", inplace=True)
-    df = df.apply(lambda x: pd.to_numeric(x, errors="coerce"), axis=1)
-    # compute additional variables from lookup table
-    for row in tqdm(evals):
+    df = df.set_index("GEOID")
+    geoms = df["geometry"] if "geometry" in df.columns else None
+
+    # Only the raw columns the relations actually reference, as numbers. Every
+    # *component* of a summed relation is needed, not just relations that name a
+    # single column.
+    needed = set(_process_columns(list(exprs.values())))
+    data = df[[col for col in df.columns if col in needed]]
+    # numeric, with API annotation codes (-666666666 and friends) as missing
+    data = _clean_acs5_estimates(data)
+
+    # Evaluate into a dict and build the frame once: assigning 175 columns into
+    # a DataFrame one at a time fragments it badly and is what made this step
+    # slow.
+    computed = {}
+    unavailable = []
+    for name, expression in tqdm(exprs.items(), desc="Computing variables"):
         try:
-            df.eval(row, inplace=True)
-        except Exception as e:
-            print(row + " " + str(e))
-    for row in _variables["formula"].dropna().tolist():
-        try:
-            df.eval(row, inplace=True, engine="python")
-        except Exception as e:
-            print(str(row) + " " + str(e))
-    keeps = [col for col in df.columns if col in _variables.variable.tolist()]
-    df = df[keeps]
-    df["geometry"] = geoms.values
-    df = gpd.GeoDataFrame(df)
-    return df
+            computed[name] = data.eval(
+                expression, resolvers=(computed,), engine="python"
+            )
+        except Exception:
+            # A table that is not published for this vintage or geography (many
+            # are absent at block-group level) leaves its variable undefined
+            # rather than failing the whole build.
+            unavailable.append(name)
+
+    if unavailable:
+        warn(
+            f"{len(unavailable)} codebook variable(s) could not be computed "
+            f"from the input data and were omitted: {sorted(unavailable)}",
+            stacklevel=2,
+        )
+
+    out = pd.DataFrame(computed, index=data.index)
+    out = out[[name for name in _variables["variable"] if name in out.columns]]
+
+    if geoms is not None:
+        out["geometry"] = geoms
+        out = gpd.GeoDataFrame(out, geometry="geometry", crs=geoms.crs)
+    return out
 
 
 def _process_columns(input_columns):
