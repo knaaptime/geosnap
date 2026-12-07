@@ -71,6 +71,13 @@ VINTAGE_RELATIONS = [
             "n_vietnamese_persons": "B02018_022E",
         },
     ),
+    # Some columns of the 2017 geodatabase hold their neighbors' values: B02018
+    # sits three columns early, and per capita income is under B19216_010E
+    (
+        2017,
+        2017,
+        {"n_vietnamese_persons": "B02018_019E", "per_capita_income": "B19216_010E"},
+    ),
     (2012, 2012, {"n_russian_born_pop": "B05006_040E"}),
     (2013, 2018, {"n_russian_born_pop": "B05006_041E"}),
     (
